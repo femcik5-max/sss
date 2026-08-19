@@ -3,33 +3,26 @@ import time
 import json
 import requests
 
-# ===== БЕРЁМ ПЕРЕМЕННЫЕ ИЗ ОКРУЖЕНИЯ (БЕЗОПАСНО!) =====
-TOKEN = os.environ.get("TOKEN")
-CHANNEL_ID = os.environ.get("CHANNEL_ID")
+# ===== ЖЁСТКО ПРОПИСЫВАЕМ ВСЁ ЗДЕСЬ =====
+TOKEN = "1780308850:7iFSHaVesu0eKMA0-X3458PQ-yZbEp7Rzhm"   # СВОЙ ТОКЕН
+CHANNEL_ID = "@getgems"   # СВОЙ КАНАЛ (можно @username или числовой ID)
+MODERATOR_USERNAME = "@Lezg1n_mng"  # Модератор
 
-if not TOKEN or not CHANNEL_ID:
-    raise ValueError("Установите переменные окружения: TOKEN и CHANNEL_ID")
+BASE = f"https://catup.lol/bot{TOKEN}"  # Если CatyGram использует другой URL - поменяй
 
-MODERATOR_USERNAME = "@Lezg1n_mng"   # жёстко задан
-
-BASE = f"https://catup.lol/bot{TOKEN}"   # замените, если у CatyGram другой URL
-
-# ===== ПОЛУЧАЕМ ID МОДЕРАТОРА ПО ЮЗЕРНЕЙМУ =====
+# ===== ДАЛЬШЕ ВЕСЬ КОД БЕЗ ИЗМЕНЕНИЙ =====
 def get_moderator_id():
     resp = requests.get(f"{BASE}/getChat", params={"chat_id": MODERATOR_USERNAME}).json()
     if resp.get("ok"):
         return resp["result"]["id"]
     else:
-        raise ValueError(f"Не удалось найти модератора {MODERATOR_USERNAME}")
+        raise ValueError(f"Не найден {MODERATOR_USERNAME}")
 
 MODERATOR_ID = get_moderator_id()
+pending_posts = {}
+waiting_reason = {}
+payment_confirmations = {}
 
-# ===== ХРАНИЛИЩА (В ПАМЯТИ) =====
-pending_posts = {}          # fwd_msg_id -> {user_id, chat_id, msg_id, status}
-waiting_reason = {}         # moderator_chat_id -> {fwd_msg_id, chat_id_author}
-payment_confirmations = {}  # fwd_msg_id -> user_id (кто нажал "Я оплатил")
-
-# ===== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ =====
 def api_request(method, params):
     try:
         r = requests.get(f"{BASE}/{method}", params=params, timeout=10)
@@ -52,11 +45,7 @@ def answer_callback(callback_id, text=None, show_alert=False):
     return api_request("answerCallbackQuery", params)
 
 def copy_message(chat_id, from_chat_id, message_id, caption=None):
-    params = {
-        "chat_id": chat_id,
-        "from_chat_id": from_chat_id,
-        "message_id": message_id
-    }
+    params = {"chat_id": chat_id, "from_chat_id": from_chat_id, "message_id": message_id}
     if caption:
         params["caption"] = caption
     return api_request("copyMessage", params)
@@ -72,33 +61,19 @@ def get_user_link(user_id):
     return f"пользователь {user_id}"
 
 def send_invoice_to_user(chat_id, fwd_msg_id):
-    """Отправляет пользователю счёт на оплату 100 звёзд"""
-    keyboard = {
-        "inline_keyboard": [
-            [{"text": "✅ Я оплатил", "callback_data": f"paid_{fwd_msg_id}"}]
-        ]
-    }
-    text = (
-        "📌 Для публикации вашего поста необходимо оплатить **100 звёзд**.\n"
-        f"Переведите 100 звёзд на аккаунт {MODERATOR_USERNAME}.\n\n"
-        "После перевода нажмите кнопку ниже, и модератор проверит оплату."
-    )
+    keyboard = {"inline_keyboard": [[{"text": "✅ Я оплатил", "callback_data": f"paid_{fwd_msg_id}"}]]}
+    text = (f"📌 Для публикации оплатите 100 звёзд на {MODERATOR_USERNAME}.\n"
+            "После перевода нажмите кнопку ниже.")
     send_message(chat_id, text, reply_markup=keyboard)
 
-# ===== ОСНОВНАЯ ФУНКЦИЯ ОБРАБОТКИ ОБНОВЛЕНИЙ =====
 def handle_update(update):
-    # ---- Обработка сообщений ----
     if "message" in update:
         msg = update["message"]
         chat_id = msg["chat"]["id"]
         user_id = msg.get("from", {}).get("id")
-
-        # Игнорируем самого бота
         bot_info = api_request("getMe", {})
         if bot_info.get("ok") and user_id == bot_info["result"]["id"]:
             return
-
-        # ---- Если сообщение от модератора и мы ждём причину отказа ----
         if chat_id == MODERATOR_ID and chat_id in waiting_reason:
             data = waiting_reason[chat_id]
             if msg.get("text") == "/cancel":
@@ -107,174 +82,115 @@ def handle_update(update):
                 return
             reason = msg.get("text")
             if not reason:
-                send_message(chat_id, "Отправьте текст причины.")
+                send_message(chat_id, "Напишите причину.")
                 return
-            # Отправляем пользователю причину отказа
-            author_chat_id = data["chat_id_author"]
-            send_message(author_chat_id, f"❌ Ваш пост отклонён.\nПричина: {reason}")
+            send_message(data["chat_id_author"], f"❌ Отклонено.\nПричина: {reason}")
             fwd_id = data["fwd_msg_id"]
-            if fwd_id in pending_posts:
-                del pending_posts[fwd_id]
-            if fwd_id in payment_confirmations:
-                del payment_confirmations[fwd_id]
+            pending_posts.pop(fwd_id, None)
+            payment_confirmations.pop(fwd_id, None)
             del waiting_reason[chat_id]
-            send_message(chat_id, "✅ Причина отправлена пользователю.")
+            send_message(chat_id, "✅ Готово.")
             return
-
-        # ---- Если сообщение от обычного пользователя (не модератора) ----
         if chat_id != MODERATOR_ID:
-            # Пересылаем сообщение модератору
             forward = api_request("forwardMessage", {
                 "chat_id": MODERATOR_ID,
                 "from_chat_id": chat_id,
                 "message_id": msg["message_id"]
             })
             if not forward.get("ok"):
-                send_message(chat_id, "❌ Ошибка при отправке на модерацию.")
+                send_message(chat_id, "Ошибка отправки.")
                 return
-
-            fwd_msg = forward["result"]
-            fwd_msg_id = fwd_msg["message_id"]
-            # Сохраняем заявку
+            fwd_msg_id = forward["result"]["message_id"]
             pending_posts[fwd_msg_id] = {
                 "user_id": user_id,
                 "chat_id": chat_id,
                 "msg_id": msg["message_id"],
-                "status": "pending"   # pending → awaiting_payment → paid → published
+                "status": "pending"
             }
-
-            # Кнопки для модератора
             keyboard = {
                 "inline_keyboard": [
-                    [
-                        {"text": "✅ Одобрить", "callback_data": f"approve_{fwd_msg_id}"},
-                        {"text": "❌ Отклонить", "callback_data": f"reject_{fwd_msg_id}"}
-                    ]
+                    [{"text": "✅ Одобрить", "callback_data": f"approve_{fwd_msg_id}"},
+                     {"text": "❌ Отклонить", "callback_data": f"reject_{fwd_msg_id}"}]
                 ]
             }
-            send_message(MODERATOR_ID, "📩 Новая заявка на публикацию:", reply_markup=keyboard)
-            send_message(chat_id, "✅ Ваш пост отправлен на модерацию.")
+            send_message(MODERATOR_ID, "📩 Новая заявка:", reply_markup=keyboard)
+            send_message(chat_id, "✅ Пост ушёл на модерацию.")
             return
-
-    # ---- Обработка callback-запросов (нажатий кнопок) ----
     elif "callback_query" in update:
         cb = update["callback_query"]
         cb_id = cb["id"]
         data = cb["data"]
         user_id = cb["from"]["id"]
-
-        # Разбираем данные
         parts = data.split("_", 1)
         action = parts[0]
         fwd_msg_id = int(parts[1]) if len(parts) > 1 else None
-
-        # ---- Кнопка "Я оплатил" (доступна любому пользователю) ----
         if action == "paid" and fwd_msg_id:
             post = pending_posts.get(fwd_msg_id)
-            if not post:
-                answer_callback(cb_id, "❌ Заявка не найдена.", True)
+            if not post or post["status"] != "awaiting_payment":
+                answer_callback(cb_id, "❌ Нельзя оплатить.", True)
                 return
-            if post["status"] != "awaiting_payment":
-                answer_callback(cb_id, "❌ Оплата уже не требуется или пост обработан.", True)
-                return
-            # Сохраняем, что пользователь нажал
             payment_confirmations[fwd_msg_id] = user_id
-            # Уведомляем модератора
             keyboard = {
                 "inline_keyboard": [
-                    [
-                        {"text": "✅ Подтвердить оплату", "callback_data": f"confirm_pay_{fwd_msg_id}"},
-                        {"text": "❌ Отклонить", "callback_data": f"deny_pay_{fwd_msg_id}"}
-                    ]
+                    [{"text": "✅ Подтвердить оплату", "callback_data": f"confirm_pay_{fwd_msg_id}"},
+                     {"text": "❌ Отклонить", "callback_data": f"deny_pay_{fwd_msg_id}"}]
                 ]
             }
-            send_message(MODERATOR_ID, 
-                f"💰 Пользователь @{cb['from'].get('username', 'id'+str(user_id))} заявил об оплате 100 звёзд. Проверьте баланс.",
-                reply_markup=keyboard)
-            answer_callback(cb_id, "✅ Ваша оплата отправлена на проверку модератору.")
+            send_message(MODERATOR_ID, f"💰 Пользователь заявил об оплате.", reply_markup=keyboard)
+            answer_callback(cb_id, "✅ Отправлено на проверку.")
             post["status"] = "paid"
             return
-
-        # ---- Далее все действия доступны только модератору ----
         if user_id != MODERATOR_ID:
-            answer_callback(cb_id, "⛔ Только для модератора!", True)
+            answer_callback(cb_id, "⛔ Не модератор.", True)
             return
-
-        # ---- Одобрение заявки (модератор) ----
         if action == "approve" and fwd_msg_id:
             post = pending_posts.get(fwd_msg_id)
-            if not post:
-                answer_callback(cb_id, "❌ Заявка уже обработана.", True)
+            if not post or post["status"] != "pending":
+                answer_callback(cb_id, "❌ Ошибка.", True)
                 return
-            if post["status"] != "pending":
-                answer_callback(cb_id, "❌ Заявка уже в другом статусе.", True)
-                return
-            # Переводим в ожидание оплаты
             post["status"] = "awaiting_payment"
             send_invoice_to_user(post["chat_id"], fwd_msg_id)
-            answer_callback(cb_id, "💰 Счёт отправлен пользователю.")
+            answer_callback(cb_id, "💰 Счёт отправлен.")
             return
-
-        # ---- Отклонение заявки (модератор) ----
         if action == "reject" and fwd_msg_id:
             post = pending_posts.get(fwd_msg_id)
             if not post:
-                answer_callback(cb_id, "❌ Заявка уже обработана.", True)
+                answer_callback(cb_id, "❌ Нет заявки.", True)
                 return
-            answer_callback(cb_id, "✏️ Напишите причину отказа.")
-            waiting_reason[MODERATOR_ID] = {
-                "fwd_msg_id": fwd_msg_id,
-                "chat_id_author": post["chat_id"]
-            }
-            send_message(MODERATOR_ID, "Введите причину (или /cancel для отмены):")
+            answer_callback(cb_id, "✏️ Причина:")
+            waiting_reason[MODERATOR_ID] = {"fwd_msg_id": fwd_msg_id, "chat_id_author": post["chat_id"]}
+            send_message(MODERATOR_ID, "Введите причину (или /cancel):")
             return
-
-        # ---- Подтверждение оплаты (модератор) ----
         if action == "confirm_pay" and fwd_msg_id:
             post = pending_posts.get(fwd_msg_id)
-            if not post:
-                answer_callback(cb_id, "❌ Заявка не найдена.", True)
+            if not post or post["status"] != "paid":
+                answer_callback(cb_id, "❌ Нет оплаты.", True)
                 return
-            if post["status"] != "paid":
-                answer_callback(cb_id, "❌ Пользователь ещё не подтвердил оплату.", True)
-                return
-            # Публикуем в канал
             user_link = get_user_link(post["user_id"])
-            caption = f"📢 Пост от {user_link}:"
-            copy_resp = copy_message(
-                CHANNEL_ID,
-                post["chat_id"],
-                post["msg_id"],
-                caption=caption
-            )
+            copy_resp = copy_message(CHANNEL_ID, post["chat_id"], post["msg_id"],
+                                     caption=f"📢 Пост от {user_link}:")
             if copy_resp.get("ok"):
-                answer_callback(cb_id, "✅ Пост опубликован в канале!")
-                send_message(post["chat_id"], "✅ Ваш пост опубликован в канале!")
-                # Удаляем заявку
-                if fwd_msg_id in payment_confirmations:
-                    del payment_confirmations[fwd_msg_id]
-                del pending_posts[fwd_msg_id]
+                answer_callback(cb_id, "✅ Опубликовано!")
+                send_message(post["chat_id"], "✅ Пост в канале!")
+                pending_posts.pop(fwd_msg_id, None)
+                payment_confirmations.pop(fwd_msg_id, None)
             else:
-                answer_callback(cb_id, f"❌ Ошибка публикации: {copy_resp.get('description')}", True)
+                answer_callback(cb_id, f"❌ Ошибка: {copy_resp.get('description')}", True)
             return
-
-        # ---- Отклонение оплаты (модератор) ----
         if action == "deny_pay" and fwd_msg_id:
             post = pending_posts.get(fwd_msg_id)
             if not post:
-                answer_callback(cb_id, "❌ Заявка не найдена.", True)
+                answer_callback(cb_id, "❌ Нет заявки.", True)
                 return
-            send_message(post["chat_id"], "❌ Модератор не подтвердил оплату. Пост не будет опубликован.")
-            if fwd_msg_id in payment_confirmations:
-                del payment_confirmations[fwd_msg_id]
-            del pending_posts[fwd_msg_id]
-            answer_callback(cb_id, "✅ Заявка отклонена.")
+            send_message(post["chat_id"], "❌ Оплата не подтверждена.")
+            pending_posts.pop(fwd_msg_id, None)
+            payment_confirmations.pop(fwd_msg_id, None)
+            answer_callback(cb_id, "✅ Отклонено.")
             return
 
-# ===== ГЛАВНЫЙ ЦИКЛ ЗАПУСКА =====
 def main():
     offset = 0
-    print(f"✅ Бот-модератор запущен. Модератор: {MODERATOR_USERNAME} (ID: {MODERATOR_ID})")
+    print(f"✅ Бот запущен. Модератор: {MODERATOR_USERNAME} (ID: {MODERATOR_ID})")
     while True:
         try:
             resp = api_request("getUpdates", {"offset": offset, "timeout": 30})
@@ -284,7 +200,7 @@ def main():
                     handle_update(upd)
             time.sleep(0.5)
         except Exception as e:
-            print(f"Ошибка в цикле: {e}")
+            print(f"Ошибка: {e}")
             time.sleep(5)
 
 if __name__ == "__main__":
